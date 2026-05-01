@@ -1,0 +1,43 @@
+# Secrets — never commit
+.env
+*.pem
+*.key
+*.p12
+secrets/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+*.pyc
+
+# Elixir/Phoenix
+_build/
+deps/
+*.beam
+priv/static/assets/
+
+# Logs & runtime state
+logs/
+*.log
+.pids/
+*.pid
+
+# Scylla docs cache (cloned repo + generated files, not source)
+rag/scylla_docs_cache/
+
+# IDE
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Node
+node_modules/
+
+# Test artifacts
+htmlcov/
+.coverage

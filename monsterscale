@@ -1,0 +1,355 @@
+#!/bin/bash
+################################################################################
+# MonsterScale — Master Control Script
+#
+# Starts/stops both demos with a single command:
+#   ./monsterscale start        Start everything
+#   ./monsterscale stop         Stop everything
+#   ./monsterscale status       Health check all services
+#   ./monsterscale start iot    Start only IoT demo
+#   ./monsterscale start rag    Start only RAG demo
+#   ./monsterscale stop  iot    Stop only IoT demo
+#   ./monsterscale stop  rag    Stop only RAG demo
+################################################################################
+
+set -uo pipefail
+
+ROOT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
+IOT_DIR="$ROOT_DIR/anomaly_detection"
+RAG_DIR="$ROOT_DIR/rag"
+
+# Colors
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+RED='\033[0;31m'
+CYAN='\033[0;36m'
+BOLD='\033[1m'
+NC='\033[0m'
+
+banner() {
+    echo ""
+    echo -e "${CYAN}${BOLD}╔══════════════════════════════════════════════════════════╗${NC}"
+    echo -e "${CYAN}${BOLD}║           MonsterScale Demo Control                      ║${NC}"
+    echo -e "${CYAN}${BOLD}╚══════════════════════════════════════════════════════════╝${NC}"
+    echo ""
+}
+
+# ─── Ollama (shared dependency) ──────────────────────────────────────────────
+
+ensure_ollama() {
+    echo -e "${BOLD}── Ollama ──${NC}"
+    if curl -s http://localhost:11434/api/tags > /dev/null 2>&1; then
+        local ver
+        ver=$(curl -s http://localhost:11434/api/version 2>/dev/null | python3 -c "import sys,json; print(json.load(sys.stdin).get('version','?'))" 2>/dev/null || echo "?")
+        echo -e "  ${GREEN}✓ Ollama is running (v${ver})${NC}"
+    else
+        echo -e "  ${YELLOW}▶ Starting Ollama...${NC}"
+        ollama serve > /dev/null 2>&1 &
+        for i in {1..20}; do
+            if curl -s http://localhost:11434/api/tags > /dev/null 2>&1; then
+                echo -e "  ${GREEN}✓ Ollama started${NC}"
+                break
+            fi
+            [ "$i" -eq 20 ] && { echo -e "  ${RED}✗ Ollama did not start${NC}"; return 1; }
+            sleep 1
+        done
+    fi
+
+    # Ensure required models
+    for model in all-minilm:l6-v2 nomic-embed-text; do
+        if ollama list 2>/dev/null | grep -q "$model"; then
+            echo -e "  ${GREEN}✓ Model ${model} available${NC}"
+        else
+            echo -e "  ${YELLOW}▶ Pulling ${model}...${NC}"
+            ollama pull "$model"
+        fi
+    done
+    echo ""
+}
+
+# ─── IoT Demo ────────────────────────────────────────────────────────────────
+
+start_iot() {
+    echo -e "${BOLD}── IoT Anomaly Detection Pipeline ──${NC}"
+
+    # Check Docker
+    if ! docker info > /dev/null 2>&1; then
+        echo -e "  ${RED}✗ Docker is not running. Please start Docker Desktop.${NC}"
+        return 1
+    fi
+
+    cd "$IOT_DIR"
+    mkdir -p logs
+
+    # Docker pipeline — clean restart to avoid stale Zookeeper state
+    echo -e "  ${GREEN}▶ Starting Docker pipeline (Kafka + Producer + Consumer + Detectors)...${NC}"
+    docker-compose down -v 2>&1 | sed 's/^/    /'
+    docker-compose up -d --build 2>&1 | sed 's/^/    /'
+
+    echo -e "  ${YELLOW}  Waiting for Kafka...${NC}"
+    for i in {1..30}; do
+        if docker exec kafka kafka-broker-api-versions --bootstrap-server localhost:9092 > /dev/null 2>&1; then
+            echo -e "  ${GREEN}✓ Kafka is ready${NC}"
+            break
+        fi
+        [ "$i" -eq 30 ] && echo -e "  ${YELLOW}⚠ Kafka slow to start — continuing${NC}"
+        sleep 1
+    done
+
+    # Dashboard
+    echo -e "  ${GREEN}▶ Starting dashboard...${NC}"
+    bash dashboard/start_dashboard.sh 2>&1 | sed 's/^/    /'
+
+    echo -e "  ${GREEN}✓ IoT demo running${NC}"
+    echo -e "    Dashboard:  ${CYAN}http://localhost:8050${NC}"
+    echo ""
+}
+
+stop_iot() {
+    echo -e "${BOLD}── Stopping IoT Demo ──${NC}"
+
+    # Stop tunnel
+    if command -v dashboard-tunnel > /dev/null 2>&1; then
+        dashboard-tunnel stop 2>&1 | sed 's/^/  /'
+    fi
+
+    # Stop local processes (dashboard only — pipeline runs in Docker)
+    if pgrep -f "dashboard/app.py" > /dev/null 2>&1; then
+        echo -e "  ${GREEN}▶ Stopping dashboard...${NC}"
+        pkill -f "dashboard/app.py" 2>/dev/null || true
+    fi
+
+    # Stop Docker containers (Kafka + Producer + Consumer + Detectors)
+    if [ -f "$IOT_DIR/docker-compose.yml" ]; then
+        echo -e "  ${GREEN}▶ Stopping Docker containers...${NC}"
+        cd "$IOT_DIR"
+        docker-compose down 2>&1 | sed 's/^/    /'
+    fi
+
+    echo -e "  ${GREEN}✓ IoT demo stopped${NC}"
+    echo ""
+}
+
+status_iot() {
+    echo -e "${BOLD}── IoT Demo ──${NC}"
+
+    # Docker containers
+    for container_label in \
+        "zookeeper:Zookeeper" \
+        "kafka:Kafka" \
+        "iot-producer:Producer" \
+        "iot-consumer:Consumer" \
+        "iot-detector-paths12:Detector (Paths 1+2)" \
+        "iot-detector-path3:Detector (Path 3 Vector)"; do
+        container="${container_label%%:*}"
+        label="${container_label##*:}"
+        status=$(docker ps --filter "name=^${container}$" --format '{{.Status}}' 2>/dev/null)
+        if [ -n "$status" ]; then
+            echo -e "  ${GREEN}✓ ${label}${NC} — $status"
+        else
+            echo -e "  ${RED}✗ ${label}${NC} — stopped"
+        fi
+    done
+
+    # Local processes (dashboard only)
+    pid=$(pgrep -f "dashboard/app.py" 2>/dev/null | head -1)
+    if [ -n "$pid" ]; then
+        echo -e "  ${GREEN}✓ Dashboard${NC} — PID $pid"
+    else
+        echo -e "  ${RED}✗ Dashboard${NC} — stopped"
+    fi
+
+    # Tunnels
+    if command -v dashboard-tunnel > /dev/null 2>&1; then
+        dashboard-tunnel status 2>&1 | sed 's/^/  /'
+    fi
+    echo ""
+}
+
+# ─── RAG Demo ────────────────────────────────────────────────────────────────
+
+start_rag() {
+    echo -e "${BOLD}── ScyllaDB RAG Demo ──${NC}"
+
+    if [ ! -f "$RAG_DIR/start.sh" ]; then
+        echo -e "  ${RED}✗ RAG demo not found at $RAG_DIR${NC}"
+        return 1
+    fi
+
+    cd "$RAG_DIR"
+    bash start.sh 2>&1 | sed 's/^/  /'
+
+    # Start RAG tunnel
+    if command -v rag-tunnel > /dev/null 2>&1; then
+        echo -e "  ${GREEN}▶ Starting RAG Cloudflare tunnel...${NC}"
+        rag-tunnel start 2>&1 | sed 's/^/    /'
+    fi
+
+    echo -e "  ${GREEN}✓ RAG demo running${NC}"
+    echo -e "    Frontend:  ${CYAN}http://localhost:4000${NC}"
+    echo -e "    API Docs:  ${CYAN}http://localhost:8000/docs${NC}"
+    echo ""
+}
+
+stop_rag() {
+    echo -e "${BOLD}── Stopping RAG Demo ──${NC}"
+
+    # Stop RAG tunnel
+    if command -v rag-tunnel > /dev/null 2>&1; then
+        rag-tunnel stop 2>&1 | sed 's/^/  /'
+    fi
+
+    if [ -f "$RAG_DIR/stop.sh" ]; then
+        cd "$RAG_DIR"
+        bash stop.sh 2>&1 | sed 's/^/  /'
+    else
+        echo -e "  ${YELLOW}⚠ No stop script found${NC}"
+    fi
+    echo ""
+}
+
+status_rag() {
+    echo -e "${BOLD}── RAG Demo ──${NC}"
+
+    for svc_label in \
+        "8000:FastAPI Backend" \
+        "4000:Phoenix Frontend"; do
+        port="${svc_label%%:*}"
+        label="${svc_label##*:}"
+        if lsof -ti:"$port" > /dev/null 2>&1; then
+            echo -e "  ${GREEN}✓ ${label}${NC} — port $port"
+        else
+            echo -e "  ${RED}✗ ${label}${NC} — stopped"
+        fi
+    done
+
+    if command -v rag-tunnel > /dev/null 2>&1; then
+        rag-tunnel status 2>&1 | sed 's/^/  /'
+    fi
+    echo ""
+}
+
+# ─── Tunnels ─────────────────────────────────────────────────────────────────
+
+start_tunnels() {
+    echo -e "${BOLD}── Cloudflare Tunnels ──${NC}"
+    if command -v dashboard-tunnel > /dev/null 2>&1; then
+        dashboard-tunnel start 2>&1 | sed 's/^/  /'
+    else
+        echo -e "  ${YELLOW}⚠ dashboard-tunnel not in PATH${NC}"
+    fi
+    if command -v ollama-tunnel > /dev/null 2>&1; then
+        ollama-tunnel start 2>&1 | sed 's/^/  /'
+    else
+        echo -e "  ${YELLOW}⚠ ollama-tunnel not in PATH${NC}"
+    fi
+    # Start watchdog to auto-restart dead tunnels
+    if command -v tunnel-watchdog > /dev/null 2>&1; then
+        tunnel-watchdog start 2>&1 | sed 's/^/  /'
+    fi
+    echo ""
+}
+
+stop_tunnels() {
+    # Stop watchdog first so it doesn't restart tunnels we're stopping
+    if command -v tunnel-watchdog > /dev/null 2>&1; then
+        tunnel-watchdog stop 2>/dev/null || true
+    fi
+    for tun in dashboard-tunnel rag-tunnel ollama-tunnel; do
+        if command -v "$tun" > /dev/null 2>&1; then
+            $tun stop 2>/dev/null || true
+        fi
+    done
+}
+
+status_tunnels() {
+    echo -e "${BOLD}── Tunnels ──${NC}"
+    for tun in dashboard-tunnel rag-tunnel ollama-tunnel; do
+        if command -v "$tun" > /dev/null 2>&1; then
+            $tun status 2>&1 | sed 's/^/  /'
+        fi
+    done
+    if command -v tunnel-watchdog > /dev/null 2>&1; then
+        tunnel-watchdog status 2>&1 | sed 's/^/  /'
+    fi
+    echo ""
+}
+
+# ─── Summary ─────────────────────────────────────────────────────────────────
+
+print_summary() {
+    echo -e "${CYAN}${BOLD}╔══════════════════════════════════════════════════════════╗${NC}"
+    echo -e "${CYAN}${BOLD}║  All services started                                    ║${NC}"
+    echo -e "${CYAN}${BOLD}╠══════════════════════════════════════════════════════════╣${NC}"
+    echo -e "${CYAN}${BOLD}║${NC}  IoT Dashboard   ${CYAN}http://localhost:8050${NC}                  ${CYAN}${BOLD}║${NC}"
+    echo -e "${CYAN}${BOLD}║${NC}  RAG Frontend    ${CYAN}http://localhost:4000${NC}                  ${CYAN}${BOLD}║${NC}"
+    echo -e "${CYAN}${BOLD}║${NC}  RAG API Docs    ${CYAN}http://localhost:8000/docs${NC}             ${CYAN}${BOLD}║${NC}"
+    echo -e "${CYAN}${BOLD}║${NC}  Ollama          ${CYAN}http://localhost:11434${NC}                 ${CYAN}${BOLD}║${NC}"
+    echo -e "${CYAN}${BOLD}╠══════════════════════════════════════════════════════════╣${NC}"
+    echo -e "${CYAN}${BOLD}║${NC}  Stop:   ${BOLD}./monsterscale stop${NC}                            ${CYAN}${BOLD}║${NC}"
+    echo -e "${CYAN}${BOLD}║${NC}  Status: ${BOLD}./monsterscale status${NC}                          ${CYAN}${BOLD}║${NC}"
+    echo -e "${CYAN}${BOLD}╚══════════════════════════════════════════════════════════╝${NC}"
+    echo ""
+}
+
+# ─── Main ────────────────────────────────────────────────────────────────────
+
+ACTION="${1:-}"
+TARGET="${2:-all}"
+
+case "$ACTION" in
+    start)
+        banner
+        ensure_ollama
+        case "$TARGET" in
+            iot)  start_iot ;;
+            rag)  start_rag ;;
+            all)
+                start_iot
+                start_rag
+                start_tunnels
+                print_summary
+                ;;
+            *)    echo "Unknown target: $TARGET. Use: iot, rag, or all" ;;
+        esac
+        ;;
+    stop)
+        banner
+        case "$TARGET" in
+            iot)  stop_iot ;;
+            rag)  stop_rag ;;
+            all)
+                stop_tunnels
+                stop_iot
+                stop_rag
+                echo -e "${GREEN}${BOLD}✓ Everything stopped${NC}"
+                echo ""
+                ;;
+            *)    echo "Unknown target: $TARGET. Use: iot, rag, or all" ;;
+        esac
+        ;;
+    status)
+        banner
+        echo -e "${BOLD}── Ollama ──${NC}"
+        if curl -s http://localhost:11434/api/tags > /dev/null 2>&1; then
+            _ver=$(curl -s http://localhost:11434/api/version 2>/dev/null | python3 -c "import sys,json; print(json.load(sys.stdin).get('version','?'))" 2>/dev/null || echo "?")
+            echo -e "  ${GREEN}✓ Running (v${_ver})${NC}"
+        else
+            echo -e "  ${RED}✗ Not running${NC}"
+        fi
+        echo ""
+        status_iot
+        status_rag
+        status_tunnels
+        ;;
+    *)
+        echo "Usage: ./monsterscale {start|stop|status} [iot|rag|all]"
+        echo ""
+        echo "Examples:"
+        echo "  ./monsterscale start          Start everything"
+        echo "  ./monsterscale start iot      Start only IoT demo"
+        echo "  ./monsterscale start rag      Start only RAG demo"
+        echo "  ./monsterscale stop           Stop everything"
+        echo "  ./monsterscale status         Check all services"
+        ;;
+esac
